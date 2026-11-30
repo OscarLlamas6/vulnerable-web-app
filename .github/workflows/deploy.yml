@@ -1,19 +1,83 @@
-name: Deploy Vulnerable Application                                  # workflow name
+name: Deploy Vulnerable Application
 
 on:
   push:
     branches:
       - master
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  PROJECT_ID: mlops-2026-oscar-playground
+  REGION: us-central1
+  SERVICE: vulnerable-app-oscar-llamas
+  IMAGE: us-central1-docker.pkg.dev/mlops-2026-oscar-playground/vulnerable-app/web:${{ github.sha }}
+
+# Los análisis de seguridad reportan hallazgos pero no bloquean el despliegue:
+# la aplicación es vulnerable a propósito.
 jobs:
-  deploy-heroku:
-    name: Deploy Heroku
+  security:
+    name: Security scans (secrets, SAST, dependencies)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v2
-      - uses: akhileshns/heroku-deploy@v3.12.12 # This is the action
+      - uses: actions/checkout@v4
         with:
-          heroku_api_key: ${{secrets.HEROKU_API_KEY}}
-          heroku_app_name: "app-vulnerable2022" #Must be unique in Heroku
-          heroku_email: "roxsrossve@gmail.com"
-          remote_branch: "master"
-          usedocker: true
+          fetch-depth: 0
+
+      - name: Secret scanning (Gitleaks)
+        continue-on-error: true
+        run: docker run --rm -v "$PWD:/src" zricethezav/gitleaks:v8.18.4 detect --source=/src --redact --verbose
+
+      - name: SAST (Semgrep)
+        continue-on-error: true
+        run: docker run --rm -v "$PWD:/src" semgrep/semgrep:1.90.0 semgrep scan --config p/javascript --config p/nodejs --config p/secrets --error /src
+
+      - name: Dependency audit (npm audit)
+        continue-on-error: true
+        run: npm audit --package-lock-only
+
+  deploy:
+    name: Build, scan and deploy to Cloud Run
+    needs: security
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build image
+        run: docker build -t "$IMAGE" .
+
+      - name: Image scan (Trivy)
+        continue-on-error: true
+        run: docker run --rm -v /var/run/docker.sock:/var/run/docker.sock aquasec/trivy:0.69.3 image --severity HIGH,CRITICAL --exit-code 1 "$IMAGE"
+
+      - uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: projects/1041979933985/locations/global/workloadIdentityPools/github/providers/github-vwa
+          service_account: vwa-deployer@mlops-2026-oscar-playground.iam.gserviceaccount.com
+
+      - uses: google-github-actions/setup-gcloud@v2
+
+      - name: Push image
+        run: |
+          gcloud auth configure-docker "$REGION-docker.pkg.dev" --quiet
+          docker push "$IMAGE"
+
+      # max-instances=1: las sesiones y el XSS almacenado viven en memoria
+      - name: Deploy
+        run: |
+          gcloud run deploy "$SERVICE" \
+            --image "$IMAGE" \
+            --project "$PROJECT_ID" \
+            --region "$REGION" \
+            --port 8080 \
+            --allow-unauthenticated \
+            --max-instances 1 \
+            --service-account "vwa-runtime@$PROJECT_ID.iam.gserviceaccount.com"
+          URL=$(gcloud run services describe "$SERVICE" --project "$PROJECT_ID" --region "$REGION" --format 'value(status.url)')
+          curl --fail --retry 5 --retry-all-errors -o /dev/null "$URL"
+          echo "### App desplegada: $URL" >> "$GITHUB_STEP_SUMMARY"
