@@ -1,0 +1,50 @@
+name: CI
+
+on:
+  pull_request:
+    branches: [master]
+
+# Sin credenciales de GCP: CI solo lee el repositorio.
+permissions:
+  contents: read
+
+jobs:
+  terraform:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e # v4.0.1
+        with:
+          terraform_version: 1.16.6
+          terraform_wrapper: false
+      - run: terraform fmt -check -recursive infra
+      - name: terraform init and validate in every root
+        run: |
+          for dir in infra/*/; do
+            terraform -chdir="$dir" init -backend=false -input=false
+            terraform -chdir="$dir" validate
+          done
+
+  security:
+    runs-on: ubuntu-latest
+    env:
+      # No terraform binary here, and the checkout is detached (no branch name to validate).
+      SKIP: terraform_fmt,check-branch-name
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: "3.12"
+      - run: pip install pre-commit==4.5.1
+      - name: Hooks, gitleaks history scan and pre-commit on all files
+        run: ./scripts/setup-dev.sh --yes
+      - name: Prove the secret barrier blocks fake secrets
+        env:
+          SKIP: ""
+        run: |
+          export PATH="$HOME/.local/bin:$PATH"
+          git config --global user.name "ci"
+          git config --global user.email "ci@example.com"
+          ./scripts/test-secret-hooks.sh

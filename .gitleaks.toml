@@ -1,0 +1,58 @@
+# gitleaks configuration. Used by the pre-commit hook, the pre-push hook and CI.
+title = "vulnerable-web-app gitleaks config"
+
+[extend]
+# Keep every official rule and add our own on top.
+useDefault = true
+
+[[rules]]
+id = "gcp-service-account-key"
+description = "GCP service account key file (JSON with private_key_id and private_key)"
+regex = '''(?s)["]private_key_id["]\s*:\s*["][^"]+["].{0,300}?["]private_key["]\s*:\s*["]-----BEGIN'''
+keywords = ['private_key_id']
+
+[[rules]]
+id = "gcp-api-key"
+description = "Google API key"
+regex = '''AIza[0-9A-Za-z\-_]{35}'''
+keywords = ["aiza"]
+
+[[rules]]
+id = "gcp-oauth-refresh-token"
+description = "Google OAuth refresh token"
+regex = '''1//[0-9A-Za-z\-_]{40,}'''
+keywords = ["1//"]
+
+[[rules]]
+id = "generic-api-key-assignment"
+description = "Assignment of a long literal to api_key / secret / token / password"
+# The value must END at a quote, whitespace, comma, semicolon or end of line. A reference such as
+# `secret = google_secret_manager_secret.api_key.secret_id` continues with a dot, so it is not a literal.
+regex = '''(?im)(?:api[_-]?key|secret|token|password)["']?\s*[:=]\s*["']?([A-Za-z0-9_\-]{16,})(?:["'\s,;]|$)'''
+secretGroup = 1
+# Minimum Shannon entropy of the captured value: filters out placeholders and prose.
+entropy = 3.0
+keywords = ["api_key", "api-key", "apikey", "secret", "token", "password"]
+
+# Allowlist kept minimal on purpose: an exception only applies when BOTH the path
+# and the content match, so a real secret pasted into .env.example is still caught.
+[[allowlists]]
+description = "Documented placeholder in .env.example"
+condition = "AND"
+paths = ['''^\.env\.example$''']
+regexes = ['''changeme''']
+
+# The app is vulnerable ON PURPOSE: this hardcoded session secret is part of the exercise.
+[[allowlists]]
+description = "Intentional hardcoded session secret of the vulnerable app"
+condition = "AND"
+paths = ['''^server\.js$''']
+regexes = ['''supersecretsecur3passw0rd''']
+
+# Fake CSRF token used as an attack example in one of the exercises.
+[[allowlists]]
+description = "Example CSRF token in the CSRF exercise"
+condition = "AND"
+regexTarget = "line"
+paths = ['''^views/general\.html$''']
+regexes = ['''diddle@mit\.edu&csrf_token=''']

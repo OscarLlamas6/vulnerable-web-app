@@ -3,3 +3,8 @@
 node_modules
 # Credenciales temporales que genera google-github-actions/auth
 gha-creds-*.json
+# El Dockerfile hace COPY . . : nada de infraestructura ni de estado local en la imagen
+infra
+scripts
+.env
+.env.*

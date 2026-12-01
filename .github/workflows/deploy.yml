@@ -4,16 +4,34 @@ on:
   push:
     branches:
       - master
+    # Solo cambios que afectan lo que corre en Cloud Run disparan un despliegue.
+    paths:
+      - "server.js"
+      - "views/**"
+      - "static/**"
+      - "package.json"
+      - "package-lock.json"
+      - "npm-shrinkwrap.json"
+      - "Dockerfile"
+      - ".dockerignore"
+      - ".github/workflows/deploy.yml"
   workflow_dispatch:
+
+# Un despliegue a la vez; nunca se cancela uno a medias.
+concurrency:
+  group: deploy
+  cancel-in-progress: false
 
 permissions:
   contents: read
 
+# La infraestructura la crea Terraform (infra/); este workflow solo construye y despliega.
+# Los valores son Variables del repositorio (no Secrets: ninguno es sensible).
 env:
-  PROJECT_ID: mlops-2026-oscar-playground
-  REGION: us-central1
-  SERVICE: vulnerable-app-oscar-llamas
-  IMAGE: us-central1-docker.pkg.dev/mlops-2026-oscar-playground/vulnerable-app/web:${{ github.sha }}
+  PROJECT_ID: ${{ vars.GCP_PROJECT_ID }}
+  REGION: ${{ vars.GCP_REGION }}
+  SERVICE: ${{ vars.SERVICE_NAME }}
+  IMAGE: ${{ vars.AR_REPO }}/web:${{ github.sha }}
 
 # Los análisis de seguridad reportan hallazgos pero no bloquean el despliegue:
 # la aplicación es vulnerable a propósito.
@@ -22,13 +40,13 @@ jobs:
     name: Security scans (secrets, SAST, dependencies)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
 
       - name: Secret scanning (Gitleaks)
         continue-on-error: true
-        run: docker run --rm -v "$PWD:/src" zricethezav/gitleaks:v8.18.4 detect --source=/src --redact --verbose
+        run: docker run --rm -v "$PWD:/src" zricethezav/gitleaks:v8.30.1 detect --source=/src --redact --verbose
 
       - name: SAST (Semgrep)
         continue-on-error: true
@@ -46,7 +64,7 @@ jobs:
       contents: read
       id-token: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Build image
         run: docker build -t "$IMAGE" .
@@ -55,29 +73,22 @@ jobs:
         continue-on-error: true
         run: docker run --rm -v /var/run/docker.sock:/var/run/docker.sock aquasec/trivy:0.69.3 image --severity HIGH,CRITICAL --exit-code 1 "$IMAGE"
 
-      - uses: google-github-actions/auth@v2
+      - uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3
         with:
-          workload_identity_provider: projects/1041979933985/locations/global/workloadIdentityPools/github/providers/github-vwa
-          service_account: vwa-deployer@mlops-2026-oscar-playground.iam.gserviceaccount.com
+          workload_identity_provider: ${{ vars.WIF_PROVIDER }}
+          service_account: ${{ vars.DEPLOYER_SERVICE_ACCOUNT }}
 
-      - uses: google-github-actions/setup-gcloud@v2
+      - uses: google-github-actions/setup-gcloud@aa5489c8933f4cc7a4f7d45035b3b1440c9c10db # v3.0.1
 
       - name: Push image
         run: |
           gcloud auth configure-docker "$REGION-docker.pkg.dev" --quiet
           docker push "$IMAGE"
 
-      # max-instances=1: las sesiones y el XSS almacenado viven en memoria
+      # Acceso público, escalado y cuenta de ejecución los define Terraform
       - name: Deploy
         run: |
-          gcloud run deploy "$SERVICE" \
-            --image "$IMAGE" \
-            --project "$PROJECT_ID" \
-            --region "$REGION" \
-            --port 8080 \
-            --allow-unauthenticated \
-            --max-instances 1 \
-            --service-account "vwa-runtime@$PROJECT_ID.iam.gserviceaccount.com"
+          gcloud run deploy "$SERVICE" --image "$IMAGE" --project "$PROJECT_ID" --region "$REGION" --quiet
           URL=$(gcloud run services describe "$SERVICE" --project "$PROJECT_ID" --region "$REGION" --format 'value(status.url)')
           curl --fail --retry 5 --retry-all-errors -o /dev/null "$URL"
           echo "### App desplegada: $URL" >> "$GITHUB_STEP_SUMMARY"
